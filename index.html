@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sala de telas</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#17132e;color:#f1efff;font:16px/1.4 system-ui,sans-serif;height:100dvh}
+button,input{font:inherit;border:0;border-radius:12px;padding:12px 16px}
+button{background:#342c63;color:inherit;cursor:pointer;font-weight:700}
+button.on{background:#5b3df5}
+button.off{background:#c93655}
+#lobby{display:grid;place-items:center;height:100%;padding:16px}
+form{background:#241e47;padding:28px;border-radius:20px;width:min(360px,100%);display:grid;gap:12px}
+h1{margin:0}
+#app{display:grid;grid-template:auto 1fr auto/230px 1fr;height:100%}
+header{grid-column:1/-1;padding:12px 16px;display:flex;justify-content:space-between;gap:12px;background:#241e47}
+aside{background:#1f1a3d;padding:12px;overflow:auto}
+li{display:flex;gap:10px;align-items:center;margin-bottom:12px;overflow-wrap:anywhere}
+ul{list-style:none;padding:0;margin:0}
+.av{flex:none;width:38px;height:38px;border-radius:50%;background:#ffd23f;color:#17132e;display:grid;place-items:center;font-weight:800}
+small{display:block;opacity:.75}
+main{padding:12px;overflow:auto}
+#grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(380px,100%),1fr));gap:12px}
+figure{margin:0;background:#241e47;border-radius:14px;padding:8px}
+video{width:100%;aspect-ratio:16/9;background:#000;border-radius:8px;display:block}
+footer{grid-column:1/-1;display:flex;flex-wrap:wrap;justify-content:center;gap:8px;padding:12px;background:#241e47}
+[hidden]{display:none!important}
+@media(max-width:640px){#app{grid-template:auto auto 1fr auto/1fr}aside{max-height:28dvh}}
+</style>
+</head>
+<body>
+<section id="lobby">
+  <form id="join">
+    <h1>Sala de telas</h1>
+    <label for="nick">Como seus amigos te chamam?</label>
+    <input id="nick" maxlength="20" required autocomplete="nickname">
+    <button class="on" id="enter">Entrar na chamada</button>
+    <small>O navegador vai pedir acesso ao microfone.</small>
+  </form>
+</section>
+<div id="app" hidden>
+  <header><strong id="status" role="status">Conectando…</strong><span id="time">00:00</span></header>
+  <aside><h2 id="count">Na chamada</h2><ul id="list"></ul></aside>
+  <main><p id="empty">Ninguém está compartilhando a tela.</p><div id="grid"></div></main>
+  <footer>
+    <button id="mic"></button>
+    <button id="ear">Som ligado</button>
+    <button id="share">Compartilhar tela</button>
+    <button id="copy">Copiar convite</button>
+    <button id="leave" class="off">Sair</button>
+  </footer>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const el = (tag, text) => { const e = document.createElement(tag); if (text) e.textContent = text; return e; };
+const say = t => $('status').textContent = t;
+const room = location.hash.slice(1);
+const members = {}, audios = {}, tiles = {}, out = {mic: {}, tela: {}}, local = {};
+let peer, hostConn, people = {}, name = '', deaf = false;
+try { $('nick').value = localStorage.getItem('nick') || ''; } catch {}
+
+const me = () => ({name, mic: !!local.mic?.getAudioTracks()[0].enabled, sharing: !!local.tela});
+
+async function getMic() {
+  try { local.mic = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true}}); }
+  catch { say('Sem acesso ao microfone. Libere no navegador e tente de novo.'); }
+}
+function micButton() {
+  const on = me().mic;
+  $('mic').textContent = on ? 'Microfone ligado' : 'Microfone desligado';
+  $('mic').className = on ? 'on' : 'off';
+}
+
+function drop(id) {
+  tiles[id]?.remove();
+  delete tiles[id];
+  $('empty').hidden = Object.keys(tiles).length > 0;
+}
+function tile(id, label, src) {
+  drop(id);
+  const f = el('figure'), v = el('video');
+  v.autoplay = v.playsInline = v.controls = v.muted = true;
+  v.srcObject = src;
+  f.append(v, el('figcaption', label));
+  $('grid').append(f);
+  tiles[id] = f;
+  $('empty').hidden = true;
+}
+
+function render() {
+  $('list').replaceChildren(...Object.entries(people).map(([id, p]) => {
+    const li = el('li'), av = el('span', (p.name[0] || '?').toUpperCase()), info = el('div', id === peer.id ? p.name + ' (você)' : p.name);
+    av.className = 'av';
+    info.append(el('small', (p.mic ? 'Microfone ligado' : 'Microfone desligado') + (p.sharing ? ', transmitindo' : '')));
+    li.append(av, info);
+    return li;
+  }));
+  $('count').textContent = 'Na chamada: ' + Object.keys(people).length;
+}
+function callAll() {
+  for (const kind in out) {
+    if (!local[kind]) continue;
+    for (const id in people)
+      if (id !== peer.id && !out[kind][id]) out[kind][id] = peer.call(id, local[kind], {metadata: {kind}});
+  }
+}
+function update(list) {
+  for (const id in people) if (id !== peer.id) {
+    if (people[id].sharing && !list[id]?.sharing) drop(id);
+    if (!list[id]) { audios[id]?.remove(); delete audios[id]; }
+  }
+  people = list;
+  for (const kind in out) for (const id in out[kind]) if (!list[id]) { out[kind][id].close(); delete out[kind][id]; }
+  render();
+  callAll();
+}
+function broadcast() {
+  const list = {};
+  for (const id in members) list[id] = members[id].info;
+  for (const id in members) members[id].conn?.send(list);
+  update(list);
+}
+function announce() {
+  if (hostConn) { hostConn.send(me()); callAll(); }
+  else { members[peer.id].info = me(); broadcast(); }
+}
+
+let ready = false;
+function connected() {
+  ready = true;
+  say('Chamada conectada');
+  const start = Date.now();
+  setInterval(() => {
+    const s = Math.floor((Date.now() - start) / 1000);
+    $('time').textContent = String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+  }, 1000);
+  for (const b of document.querySelectorAll('footer button')) b.disabled = false;
+}
+
+$('join').onsubmit = async e => {
+  e.preventDefault();
+  name = $('nick').value.trim() || 'Amigo';
+  try { localStorage.setItem('nick', name); } catch {}
+  $('enter').disabled = true;
+  $('lobby').hidden = true;
+  $('app').hidden = false;
+  for (const b of document.querySelectorAll('footer button:not(#leave)')) b.disabled = true;
+  if (!window.Peer) return say('Não consegui carregar a conexão. Recarregue a página.');
+  micButton();
+  peer = new Peer();
+  getMic().then(() => { micButton(); if (ready) announce(); });
+  setTimeout(() => { if (!ready) say('Ainda conectando. A rede pode estar bloqueando; recarregue ou troque de rede.'); }, 12000);
+  peer.on('open', id => {
+    if (room) {
+      hostConn = peer.connect(room, {reliable: true});
+      hostConn.on('open', () => { connected(); announce(); });
+      hostConn.on('data', update);
+      hostConn.on('close', () => say('A sala fechou: quem a criou saiu.'));
+    } else {
+      history.replaceState(null, '', '#' + id);
+      members[id] = {info: me()};
+      connected();
+      broadcast();
+    }
+  });
+  peer.on('connection', conn => {
+    conn.on('data', d => {
+      members[conn.peer] = {conn, info: {name: String(d.name).slice(0, 20), mic: !!d.mic, sharing: !!d.sharing}};
+      broadcast();
+    });
+    conn.on('close', () => { delete members[conn.peer]; broadcast(); });
+  });
+  peer.on('call', call => {
+    call.answer();
+    call.on('stream', s => {
+      const id = call.peer;
+      if (call.metadata?.kind === 'mic') {
+        const a = audios[id] ||= document.body.appendChild(el('audio'));
+        a.autoplay = true;
+        a.muted = deaf;
+        if (a.srcObject !== s) a.srcObject = s;
+      } else if (tiles[id]?.querySelector('video').srcObject !== s) {
+        tile(id, people[id]?.name || 'Amigo', s);
+      }
+    });
+  });
+  peer.on('error', e => say(e.type === 'peer-unavailable'
+    ? 'Essa sala não existe mais. Peça um convite novo.'
+    : 'Falha na conexão (' + e.type + '). Recarregue a página.'));
+};
+
+$('mic').onclick = async () => {
+  if (local.mic) { const t = local.mic.getAudioTracks()[0]; t.enabled = !t.enabled; }
+  else await getMic();
+  micButton();
+  announce();
+};
+$('ear').onclick = () => {
+  deaf = !deaf;
+  document.querySelectorAll('audio').forEach(a => a.muted = deaf);
+  if (deaf) document.querySelectorAll('video').forEach(v => v.muted = true);
+  $('ear').textContent = deaf ? 'Som desligado' : 'Som ligado';
+  $('ear').className = deaf ? 'off' : '';
+};
+function stopShare() {
+  local.tela.getTracks().forEach(t => t.stop());
+  delete local.tela;
+  for (const id in out.tela) { out.tela[id].close(); delete out.tela[id]; }
+  drop(peer.id);
+  $('share').textContent = 'Compartilhar tela';
+  announce();
+}
+$('share').onclick = async () => {
+  if (local.tela) return stopShare();
+  if (!navigator.mediaDevices?.getDisplayMedia) return say('Para compartilhar a tela, use um computador.');
+  try { local.tela = await navigator.mediaDevices.getDisplayMedia({video: true, audio: true}); }
+  catch { return; }
+  local.tela.getVideoTracks()[0].onended = () => local.tela && stopShare();
+  tile(peer.id, 'Sua tela', local.tela);
+  $('share').textContent = 'Parar transmissão';
+  announce();
+};
+$('copy').onclick = () => {
+  const url = location.href.split('#')[0] + '#' + (room || peer.id);
+  navigator.clipboard.writeText(url).then(() => say('Convite copiado'), () => say(url));
+};
+$('leave').onclick = () => {
+  peer?.destroy();
+  if (!room) history.replaceState(null, '', location.pathname);
+  location.reload();
+};
+addEventListener('hashchange', () => location.reload());
+</script>
+</body>
+</html>
